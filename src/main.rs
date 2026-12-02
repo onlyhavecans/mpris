@@ -7,6 +7,8 @@ use base64::{Engine as _, engine::general_purpose};
 use futures_util::StreamExt;
 use openaction::*;
 use std::collections::HashMap;
+use std::sync::RwLock;
+use tokio::sync::Notify;
 use zbus::fdo::DBusProxy;
 use zbus::{Connection, MatchRule, MessageStream, MessageType, Proxy};
 use zvariant::Value;
@@ -29,6 +31,63 @@ async fn fetch_and_convert_to_data_url(url: &str) -> Result<String> {
 	Ok(format!("data:{};base64,{}", mime_type, base64_data))
 }
 
+const MPRIS_PREFIX: &str = "org.mpris.MediaPlayer2.";
+
+// (lowercase player name prefixes in priority order, use listed players only)
+static PLAYER_CONFIG: RwLock<(Vec<String>, bool)> = RwLock::new((Vec::new(), false));
+static CONFIG_CHANGED: Notify = Notify::const_new();
+
+fn pick_player(names: &[String], priority: &[String], exclusive: bool) -> Option<String> {
+	let players = || names.iter().filter(|name| name.starts_with(MPRIS_PREFIX));
+	priority
+		.iter()
+		.find_map(|wanted| {
+			players().find(|name| {
+				name[MPRIS_PREFIX.len()..]
+					.to_lowercase()
+					.starts_with(wanted)
+			})
+		})
+		.or_else(|| {
+			if exclusive && !priority.is_empty() {
+				None
+			} else {
+				players().next()
+			}
+		})
+		.cloned()
+}
+
+struct GlobalHandler;
+#[async_trait]
+impl global_events::GlobalEventHandler for GlobalHandler {
+	async fn plugin_ready(&self) -> OpenActionResult<()> {
+		get_global_settings().await
+	}
+
+	async fn did_receive_global_settings(
+		&self,
+		event: global_events::DidReceiveGlobalSettingsEvent,
+	) -> OpenActionResult<()> {
+		let settings = event.payload.settings;
+		let players = settings
+			.get("players")
+			.and_then(|value| value.as_str())
+			.unwrap_or_default()
+			.lines()
+			.map(|line| line.trim().to_lowercase())
+			.filter(|line| !line.is_empty())
+			.collect();
+		let exclusive = settings
+			.get("exclusive")
+			.and_then(|value| value.as_bool())
+			.unwrap_or(false);
+		*PLAYER_CONFIG.write().unwrap() = (players, exclusive);
+		CONFIG_CHANGED.notify_one();
+		Ok(())
+	}
+}
+
 async fn find_active_player(conn: &Connection) -> Result<String> {
 	let proxy = Proxy::new(
 		conn,
@@ -39,9 +98,8 @@ async fn find_active_player(conn: &Connection) -> Result<String> {
 	.await?;
 
 	let names: Vec<String> = proxy.call("ListNames", &()).await?;
-	names
-		.into_iter()
-		.find(|name| name.starts_with("org.mpris.MediaPlayer2."))
+	let (priority, exclusive) = PLAYER_CONFIG.read().unwrap().clone();
+	pick_player(&names, &priority, exclusive)
 		.ok_or_else(|| anyhow::anyhow!("No MPRIS players found"))
 }
 
@@ -202,6 +260,24 @@ async fn watch_album_art() {
 		}
 	};
 
+	let dbus_proxy = match DBusProxy::new(&connection).await {
+		Ok(proxy) => proxy,
+		Err(error) => {
+			log::error!("Failed to create DBus proxy: {}", error);
+			return;
+		}
+	};
+
+	let name_owner_rule = MatchRule::builder()
+		.msg_type(MessageType::Signal)
+		.interface("org.freedesktop.DBus")
+		.and_then(|b| b.member("NameOwnerChanged"))
+		.map(|b| b.build());
+
+	if let Ok(rule) = name_owner_rule {
+		let _ = dbus_proxy.add_match_rule(rule).await;
+	}
+
 	loop {
 		update_all().await;
 
@@ -210,14 +286,6 @@ async fn watch_album_art() {
 			Err(_) => {
 				tokio::time::sleep(std::time::Duration::from_secs(1)).await;
 				continue;
-			}
-		};
-
-		let dbus_proxy = match DBusProxy::new(&connection).await {
-			Ok(proxy) => proxy,
-			Err(error) => {
-				log::error!("Failed to create DBus proxy: {}", error);
-				return;
 			}
 		};
 
@@ -236,24 +304,21 @@ async fn watch_album_art() {
 			}
 		};
 
-		if let Err(error) = dbus_proxy.add_match_rule(signal_rule).await {
+		if let Err(error) = dbus_proxy.add_match_rule(signal_rule.clone()).await {
 			log::error!("Failed to add match rule: {}", error);
 			continue;
 		}
 
-		let name_owner_rule = MatchRule::builder()
-			.msg_type(MessageType::Signal)
-			.interface("org.freedesktop.DBus")
-			.and_then(|b| b.member("NameOwnerChanged"))
-			.map(|b| b.build());
-
-		if let Ok(rule) = name_owner_rule {
-			let _ = dbus_proxy.add_match_rule(rule).await;
-		}
-
 		let mut stream = MessageStream::from(&connection);
 
-		while let Some(msg_result) = stream.next().await {
+		loop {
+			let msg_result = tokio::select! {
+				_ = CONFIG_CHANGED.notified() => break,
+				msg = stream.next() => match msg {
+					Some(msg_result) => msg_result,
+					None => break,
+				},
+			};
 			let msg = match msg_result {
 				Ok(m) => m,
 				Err(error) => {
@@ -272,9 +337,10 @@ async fn watch_album_art() {
 
 			let member = header.member().ok().flatten().map(|m| m.to_string());
 			if member.as_deref() == Some("NameOwnerChanged") {
-				if let Ok((name, _old_owner, new_owner)) = msg.body::<(String, String, String)>()
-					&& name == player_name
-					&& new_owner.is_empty()
+				// A player started or stopped: select again if the choice changes.
+				if let Ok((name, _old_owner, _new_owner)) = msg.body::<(String, String, String)>()
+					&& name.starts_with(MPRIS_PREFIX)
+					&& find_active_player(&connection).await.ok().as_ref() != Some(&player_name)
 				{
 					break;
 				}
@@ -333,6 +399,8 @@ async fn watch_album_art() {
 				}
 			}
 		}
+
+		let _ = dbus_proxy.remove_match_rule(signal_rule).await;
 	}
 }
 
@@ -358,7 +426,56 @@ async fn main() -> OpenActionResult<()> {
 	register_action(VolumeUpAction {}).await;
 	register_action(VolumeDownAction {}).await;
 
+	global_events::set_global_event_handler(&GlobalHandler);
+
 	tokio::spawn(watch_album_art());
 
 	run(std::env::args().collect()).await
+}
+
+#[cfg(test)]
+mod tests {
+	use super::pick_player;
+
+	fn pick(names: &[&str], priority: &[&str], exclusive: bool) -> Option<String> {
+		let names: Vec<String> = names
+			.iter()
+			.map(|name| format!("org.mpris.MediaPlayer2.{name}"))
+			.collect();
+		let priority: Vec<String> = priority.iter().map(|name| name.to_string()).collect();
+		pick_player(&names, &priority, exclusive).map(|name| name[23..].to_owned())
+	}
+
+	#[test]
+	fn priority_order_wins() {
+		assert_eq!(
+			pick(&["vlc", "spotify"], &["spotify", "vlc"], false).as_deref(),
+			Some("spotify")
+		);
+		assert_eq!(
+			pick(&["vlc", "mpv"], &["spotify", "vlc"], true).as_deref(),
+			Some("vlc")
+		);
+	}
+
+	#[test]
+	fn matches_prefix_without_case() {
+		assert_eq!(
+			pick(&["vlc", "Firefox.instance_1"], &["firefox"], true).as_deref(),
+			Some("Firefox.instance_1")
+		);
+	}
+
+	#[test]
+	fn unlisted_players() {
+		assert_eq!(pick(&["vlc"], &["spotify"], false).as_deref(), Some("vlc"));
+		assert_eq!(pick(&["vlc"], &["spotify"], true), None);
+	}
+
+	#[test]
+	fn empty_list_takes_first_player() {
+		assert_eq!(pick(&["vlc", "mpv"], &[], true).as_deref(), Some("vlc"));
+		let names = [":1.5".to_owned(), "org.freedesktop.DBus".to_owned()];
+		assert_eq!(pick_player(&names, &[], false), None);
+	}
 }

@@ -4,6 +4,7 @@
 	"Version": "1.4.0",
 	"Category": "Media",
 	"Icon": "icons/playpause",
+	"PropertyInspector": "pi.html",
 	"OS": [{ "Platform": "linux" }],
 	"CodePaths": {
 		"x86_64-unknown-linux-gnu": "oampris-x86_64-unknown-linux-gnu",
